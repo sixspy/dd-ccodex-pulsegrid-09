@@ -25,6 +25,9 @@ TEXT = {
     "BACKLOG": "未确认I帧超过窗口k",
     "DUAL_MASTER": "另一工牌仍占用未确认窗口",
     "LINK_STOPPED": "链路停传期间收到I帧",
+    "SEQ_WRAP_OLD": "回绕窗口内旧周期编号帧，整帧拒丢并记旧序拒收审计",
+    "WRAP_CROSS": "发送序号越过32767自然回绕，纪元续进",
+    "WRAP_CONTINUE": "翻零带新纪元帧续进",
 }
 
 

@@ -24,6 +24,11 @@ class FrameVerdict:
     hex_slice: str = ""
     bay_code: str = ""
     objects: list[dict] = field(default_factory=list)
+    # pulsegrid-09：回绕同源读数（序号窗口面/前进灯由这些字段驱动）。
+    era: int = 0
+    fingerprint: str = ""
+    wrap_phase: str = ""
+    lamp: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -44,4 +49,8 @@ class FrameVerdict:
             "hex_slice": self.hex_slice,
             "bay_code": self.bay_code,
             "objects": self.objects,
+            "era": self.era,
+            "fingerprint": self.fingerprint,
+            "wrap_phase": self.wrap_phase,
+            "lamp": self.lamp,
         }

@@ -1,4 +1,4 @@
-"""字节流：间隔树、入箱、预览、入册。"""
+"""字节流：间隔树、入箱、预览、入册、PG-WRAP-09 回绕现场装定。"""
 
 from __future__ import annotations
 
@@ -21,6 +21,10 @@ class IngestBody(BaseModel):
     batch_no: str = Field(min_length=1, max_length=40)
     hex_body: str = Field(min_length=2, max_length=20000)
     note: str = Field(default="", max_length=200)
+
+
+class WrapArmBody(BaseModel):
+    common_addr: int = Field(default=11, ge=1, le=65535)
 
 
 @router.get("/yard")
@@ -54,3 +58,15 @@ def ingest(body: IngestBody, request: Request, principal: Principal = Depends(ge
         )
     except HexSyntax as exc:
         raise HTTPException(status_code=400, detail=exc.message) from exc
+
+
+@router.post("/wrap-arm")
+def wrap_arm(body: WrapArmBody, request: Request, principal: Principal = Depends(get_principal)) -> dict:
+    """装定 PG-WRAP-09 复现现场：翻零边界窗口 + 旧纪元遥测基线，返回待入册报文。"""
+    try:
+        return request.app.state.pipeline.arm_pg_wrap_09(
+            badge=principal.badge,
+            common_addr=body.common_addr,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

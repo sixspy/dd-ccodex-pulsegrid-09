@@ -1,8 +1,15 @@
-"""本地文件库。表：duty_ops、apdu_inbox、telemetry_ledger、quarantine_lane、link_counters、type_catalog。"""
+"""本地文件库。表：duty_ops、apdu_inbox、telemetry_ledger、quarantine_lane、
+link_counters、type_catalog、seq_wrap_events（pulsegrid-09 回绕同源事件）。
+
+并发说明：FastAPI 同步路由跑在线程池，高频回绕压测会多线程同时读写。
+这里每个线程持有自己的 sqlite 连接（WAL + busy_timeout），写事务另由
+Dispatcher 的进程内锁串行化；连接统一登记，close 时全部关闭。
+"""
 
 from __future__ import annotations
 
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,6 +50,8 @@ CREATE TABLE IF NOT EXISTS telemetry_ledger (
     ns INTEGER NOT NULL,
     nr INTEGER NOT NULL,
     bay_code TEXT NOT NULL,
+    era INTEGER NOT NULL DEFAULT 0,
+    fingerprint TEXT NOT NULL DEFAULT '',
     recorded_at TEXT NOT NULL,
     FOREIGN KEY (inbox_id) REFERENCES apdu_inbox(id)
 );
@@ -76,7 +85,12 @@ CREATE TABLE IF NOT EXISTS link_counters (
     i_frames INTEGER NOT NULL,
     holder_badge TEXT NOT NULL,
     last_seen TEXT NOT NULL,
-    window_state TEXT NOT NULL
+    window_state TEXT NOT NULL,
+    era INTEGER NOT NULL DEFAULT 0,
+    wrap_state TEXT NOT NULL DEFAULT 'NONE',
+    forward_state TEXT NOT NULL DEFAULT 'FORWARD',
+    wrap_rejected INTEGER NOT NULL DEFAULT 0,
+    last_wrap_event_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS type_catalog (
     type_id INTEGER PRIMARY KEY,
@@ -88,10 +102,47 @@ CREATE TABLE IF NOT EXISTS type_catalog (
     direction TEXT NOT NULL,
     formal INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS seq_wrap_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    common_addr INTEGER NOT NULL,
+    batch_no TEXT NOT NULL,
+    frame_index INTEGER NOT NULL,
+    phase TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason_code TEXT NOT NULL DEFAULT '',
+    era_before INTEGER NOT NULL DEFAULT 0,
+    era_after INTEGER NOT NULL DEFAULT 0,
+    ns INTEGER NOT NULL DEFAULT 0,
+    expected_ns INTEGER NOT NULL DEFAULT 0,
+    wrap_state TEXT NOT NULL DEFAULT 'NONE',
+    lamp TEXT NOT NULL DEFAULT 'FORWARD',
+    fingerprint TEXT NOT NULL DEFAULT '',
+    baseline_ledger_id INTEGER NOT NULL DEFAULT 0,
+    hex_slice TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    arrived_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_inbox_batch ON apdu_inbox(batch_no);
 CREATE INDEX IF NOT EXISTS idx_tel_bay ON telemetry_ledger(bay_code, common_addr);
+-- idx_tel_fp 依赖 pulsegrid-09 新增的 fingerprint 列，须在 _migrate 补列之后创建。
 CREATE INDEX IF NOT EXISTS idx_quar_reason ON quarantine_lane(reason_code);
+CREATE INDEX IF NOT EXISTS idx_wrap_ca ON seq_wrap_events(common_addr, id);
 """
+
+# 旧版本库补齐新列（CREATE TABLE IF NOT EXISTS 不会改既有表）。
+_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
+    "telemetry_ledger": [
+        ("era", "INTEGER NOT NULL DEFAULT 0"),
+        ("fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ],
+    "link_counters": [
+        ("era", "INTEGER NOT NULL DEFAULT 0"),
+        ("wrap_state", "TEXT NOT NULL DEFAULT 'NONE'"),
+        ("forward_state", "TEXT NOT NULL DEFAULT 'FORWARD'"),
+        ("wrap_rejected", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_wrap_event_id", "INTEGER"),
+    ],
+}
 
 
 def utc_stamp() -> str:
@@ -101,29 +152,60 @@ def utc_stamp() -> str:
 class SqliteStore:
     def __init__(self, path: Path):
         self.path = Path(path)
-        self._conn: sqlite3.Connection | None = None
+        self._local = threading.local()
+        self._conns: list[sqlite3.Connection] = []
+        self._conns_lock = threading.Lock()
+        self._closed = False
 
-    def connect(self) -> None:
+    def _open(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.path, check_same_thread=False)
+        conn = sqlite3.connect(self.path, check_same_thread=False, timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        self._conn = conn
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        with self._conns_lock:
+            self._conns.append(conn)
+        return conn
+
+    def connect(self) -> None:
+        # 预建主连接（主线程），并确保库目录可用。
+        self._local.conn = self._open()
 
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        self._closed = True
+        with self._conns_lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        self._local.conn = None
 
     @property
     def conn(self) -> sqlite3.Connection:
-        if self._conn is None:
-            raise RuntimeError("文件库尚未连接")
-        return self._conn
+        if self._closed:
+            raise RuntimeError("文件库已关闭")
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._open()
+            self._local.conn = conn
+        return conn
 
     def ensure_schema(self) -> None:
-        self.conn.executescript(SCHEMA)
-        self.conn.commit()
+        conn = self.conn
+        conn.executescript(SCHEMA)
+        for table, additions in _COLUMN_MIGRATIONS.items():
+            existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            for name, declaration in additions:
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+        # 新列补齐后再建依赖新列的索引（旧库首次迁移时列此刻才存在）。
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tel_fp ON telemetry_ledger(common_addr, fingerprint)")
+        conn.commit()
 
     def _count(self, table: str) -> int:
         allowed = {
@@ -133,6 +215,7 @@ class SqliteStore:
             "quarantine_lane",
             "link_counters",
             "type_catalog",
+            "seq_wrap_events",
         }
         if table not in allowed:
             raise ValueError("未知表")
@@ -141,6 +224,16 @@ class SqliteStore:
 
     def count_inbox(self) -> int:
         return self._count("apdu_inbox")
+
+    def count_telemetry(self, common_addr: int | None = None) -> int:
+        if common_addr is None:
+            return int(self.conn.execute("SELECT COUNT(*) AS n FROM telemetry_ledger").fetchone()["n"])
+        return int(
+            self.conn.execute(
+                "SELECT COUNT(*) AS n FROM telemetry_ledger WHERE common_addr = ?",
+                (int(common_addr),),
+            ).fetchone()["n"]
+        )
 
     def seed_reference(self, duties: list[dict], type_rows: list[dict], peers: list[dict]) -> None:
         if self._count("type_catalog") == 0:
@@ -190,6 +283,11 @@ class SqliteStore:
                         "holder_badge": "",
                         "last_seen": stamp,
                         "window_state": peer["phase"],
+                        "era": 0,
+                        "wrap_state": "NONE",
+                        "forward_state": "FORWARD",
+                        "wrap_rejected": 0,
+                        "last_wrap_event_id": None,
                     }
                 )
         self.conn.commit()
@@ -234,6 +332,54 @@ class SqliteStore:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def list_wrap_events(self, limit: int = 200, common_addr: int | None = None) -> list[dict]:
+        if common_addr is None:
+            rows = self.conn.execute(
+                "SELECT * FROM seq_wrap_events ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM seq_wrap_events WHERE common_addr = ? ORDER BY id DESC LIMIT ?",
+                (int(common_addr), limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def find_ledger_fingerprint(self, common_addr: int, fingerprint: str) -> dict | None:
+        """找同一公共地址下与整帧指纹相同的最近一条正式遥测（旧纪元基线对照）。"""
+        if not fingerprint:
+            return None
+        row = self.conn.execute(
+            """
+            SELECT * FROM telemetry_ledger
+            WHERE common_addr = ? AND fingerprint = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (int(common_addr), fingerprint),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def count_ledger_after_id(self, common_addr: int, fingerprint: str, after_id: int) -> int:
+        row = self.conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM telemetry_ledger
+            WHERE common_addr = ? AND fingerprint = ? AND id > ?
+            """,
+            (int(common_addr), fingerprint, int(after_id)),
+        ).fetchone()
+        return int(row["n"])
+
+    def quarantine_exists(self, batch_no: str, frame_index: int, reason_code: str) -> bool:
+        row = self.conn.execute(
+            """
+            SELECT 1 AS hit FROM quarantine_lane
+            WHERE batch_no = ? AND frame_index = ? AND reason_code = ?
+            LIMIT 1
+            """,
+            (batch_no, int(frame_index), reason_code),
+        ).fetchone()
+        return row is not None
+
     def insert_inbox(self, batch_no: str, hex_body: str, note: str, frame_count: int, badge: str) -> int:
         cur = self.conn.execute(
             """
@@ -244,13 +390,14 @@ class SqliteStore:
         )
         return int(cur.lastrowid)
 
-    def insert_telemetry(self, row: dict) -> None:
-        self.conn.execute(
+    def insert_telemetry(self, row: dict) -> int:
+        cur = self.conn.execute(
             """
             INSERT INTO telemetry_ledger (
                 inbox_id, batch_no, frame_index, type_id, type_name, cot, cot_name,
-                common_addr, ioa, value_text, quality, time_tag, ns, nr, bay_code, recorded_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                common_addr, ioa, value_text, quality, time_tag, ns, nr, bay_code,
+                era, fingerprint, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 row["inbox_id"],
@@ -268,12 +415,15 @@ class SqliteStore:
                 row["ns"],
                 row["nr"],
                 row["bay_code"],
+                int(row.get("era") or 0),
+                str(row.get("fingerprint") or ""),
                 utc_stamp(),
             ),
         )
+        return int(cur.lastrowid)
 
-    def insert_quarantine(self, row: dict) -> None:
-        self.conn.execute(
+    def insert_quarantine(self, row: dict) -> int:
+        cur = self.conn.execute(
             """
             INSERT INTO quarantine_lane (
                 inbox_id, batch_no, frame_index, reason_code, reason_text, hex_slice,
@@ -293,6 +443,38 @@ class SqliteStore:
                 utc_stamp(),
             ),
         )
+        return int(cur.lastrowid)
+
+    def insert_wrap_event(self, row: dict) -> int:
+        cur = self.conn.execute(
+            """
+            INSERT INTO seq_wrap_events (
+                common_addr, batch_no, frame_index, phase, decision, reason_code,
+                era_before, era_after, ns, expected_ns, wrap_state, lamp,
+                fingerprint, baseline_ledger_id, hex_slice, detail, arrived_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(row["common_addr"]),
+                row["batch_no"],
+                int(row["frame_index"]),
+                row["phase"],
+                row["decision"],
+                row.get("reason_code", ""),
+                int(row.get("era_before") or 0),
+                int(row.get("era_after") or 0),
+                int(row.get("ns") or 0),
+                int(row.get("expected_ns") or 0),
+                row.get("wrap_state", "NONE"),
+                row.get("lamp", "FORWARD"),
+                row.get("fingerprint", ""),
+                int(row.get("baseline_ledger_id") or 0),
+                row.get("hex_slice", ""),
+                row.get("detail", ""),
+                utc_stamp(),
+            ),
+        )
+        return int(cur.lastrowid)
 
     def save_link(self, row: dict) -> None:
         self.conn.execute(
@@ -300,8 +482,9 @@ class SqliteStore:
             INSERT INTO link_counters (
                 common_addr, peer_name, expected_ns, unacked, last_nr, phase,
                 k_max, w_max, u_startdt, u_stopdt, u_testfr, s_frames, i_frames,
-                holder_badge, last_seen, window_state
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                holder_badge, last_seen, window_state, era, wrap_state, forward_state,
+                wrap_rejected, last_wrap_event_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(common_addr) DO UPDATE SET
                 peer_name = excluded.peer_name,
                 expected_ns = excluded.expected_ns,
@@ -317,7 +500,12 @@ class SqliteStore:
                 i_frames = excluded.i_frames,
                 holder_badge = excluded.holder_badge,
                 last_seen = excluded.last_seen,
-                window_state = excluded.window_state
+                window_state = excluded.window_state,
+                era = excluded.era,
+                wrap_state = excluded.wrap_state,
+                forward_state = excluded.forward_state,
+                wrap_rejected = excluded.wrap_rejected,
+                last_wrap_event_id = excluded.last_wrap_event_id
             """,
             (
                 row["common_addr"],
@@ -336,14 +524,20 @@ class SqliteStore:
                 row["holder_badge"],
                 row["last_seen"],
                 row["window_state"],
+                int(row.get("era") or 0),
+                row.get("wrap_state", "NONE"),
+                row.get("forward_state", "FORWARD"),
+                int(row.get("wrap_rejected") or 0),
+                row.get("last_wrap_event_id") or None,
             ),
         )
 
     @contextmanager
     def transaction(self):
+        conn = self.conn
         try:
             yield
-            self.conn.commit()
+            conn.commit()
         except Exception:
-            self.conn.rollback()
+            conn.rollback()
             raise
